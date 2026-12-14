@@ -101,11 +101,12 @@ func newEnv(t *testing.T, rateLimit int) *testEnv {
 	e.setNow(time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC))
 
 	cfg := Config{
-		PrimaryBotToken:     primaryToken,
-		PrimaryBotChatID:    chatID,
-		OwnerTelegramUserID: chatID,
-		EncKey:              encKey,
-		RateLimitPerMinute:  rateLimit,
+		PrimaryBotToken:       primaryToken,
+		OwnerTelegramUserID:   chatID,
+		EncKey:                encKey,
+		RateLimitPerMinute:    rateLimit,
+		ForbiddenBotIDs:       map[int64]bool{9001: true},
+		ForbiddenBotUsernames: map[string]bool{"schedule_ignat_agent": true},
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tgClient := telegram.NewClient(fake.URL(), &http.Client{Timeout: 5 * time.Second})
@@ -512,7 +513,7 @@ func TestAddBotListSelectDefaultRemove(t *testing.T) {
 		t.Fatalf("added bot = %+v", add.Bot)
 	}
 	// Duplicate token under a different name is rejected without echoing it.
-	errDup := expectToolError(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "sales2", "token": salesToken}), "already added")
+	errDup := expectToolError(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "sales2", "token": salesToken}), "уже добавлен")
 	if strings.Contains(errDup, salesToken) {
 		t.Fatalf("token echoed in duplicate error: %s", errDup)
 	}
@@ -678,6 +679,108 @@ func TestAddBotPerBotChatIDAndOwnerUser(t *testing.T) {
 	}
 }
 
+func TestForbiddenTodoBotAndCrossSessionOwnership(t *testing.T) {
+	e := newEnv(t, 30)
+	keyA := e.createKey(t, "a", nil)
+	sessionA, rtA := e.connect(t)
+	rtA.set(keyA)
+	var list listBotsResult
+	decodeResult(t, callTool(t, sessionA, "ses_a", "list_bots", map[string]any{}), &list)
+	if list.Count != 1 || list.Bots[0].Name != "main" {
+		t.Fatalf("session A initial bots = %+v", list)
+	}
+
+	// Adding the todo bot (by bot id or username) is always forbidden.
+	e.fake.AddBot("TOKEN_TODO", 9001, "SomeTodoBot", chatID, chatID, true)
+	e.fake.AddBot("TOKEN_TODO_NAME", 9002, "schedule_ignat_agent", chatID, chatID, true)
+	errText := expectToolError(t, callTool(t, sessionA, "ses_a", "add_bot", map[string]any{"name": "todo", "token": "TOKEN_TODO"}), "используется другим сервисом", "todo")
+	if strings.Contains(errText, "TOKEN_TODO") {
+		t.Fatalf("token leaked: %s", errText)
+	}
+	expectToolError(t, callTool(t, sessionA, "ses_a", "add_bot", map[string]any{"name": "todo2", "token": "TOKEN_TODO_NAME"}), "используется другим сервисом")
+	if _, err := e.st.FindBotByBotID(9001); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("todo bot stored: %v", err)
+	}
+	decodeResult(t, callTool(t, sessionA, "ses_a", "list_bots", map[string]any{}), &list)
+	if list.Count != 1 {
+		t.Fatalf("forbidden bot changed list: %+v", list)
+	}
+
+	// Session A adds a legit bot.
+	var add addBotResult
+	decodeResult(t, callTool(t, sessionA, "ses_a", "add_bot", map[string]any{"name": "sales", "token": salesToken}), &add)
+	if add.Bot.Name != "sales" {
+		t.Fatalf("sales add = %+v", add.Bot)
+	}
+	// Session B authenticates with its own key and gets NO bots (not even main/sales).
+	keyB := e.createKey(t, "b", nil)
+	sessionB, rtB := e.connect(t)
+	rtB.set(keyB)
+	decodeResult(t, callTool(t, sessionB, "ses_b", "list_bots", map[string]any{}), &list)
+	if list.Count != 0 {
+		t.Fatalf("session B sees foreign bots: %+v", list)
+	}
+	// Session B cannot add the same bot, even with a rotated token for the same bot_id.
+	e.fake.AddBot("TOKEN_SALES_ROTATED", 1002, "SalesBot", chatID, chatID, true)
+	expectToolError(t, callTool(t, sessionB, "ses_b", "add_bot", map[string]any{"name": "sales_stolen", "token": salesToken}), "access denied", "owned by another agent session")
+	expectToolError(t, callTool(t, sessionB, "ses_b", "add_bot", map[string]any{"name": "sales_rotated", "token": "TOKEN_SALES_ROTATED"}), "access denied", "owned by another agent session")
+	// Session B cannot use, remove or defaultify A's bots (including todo-like main).
+	for _, call := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"send_message", map[string]any{"text": "x", "bot": "main"}},
+		{"send_message", map[string]any{"text": "x", "bot": "sales"}},
+		{"set_default_bot", map[string]any{"bot": "sales"}},
+		{"remove_bot", map[string]any{"bot": "sales"}},
+	} {
+		expectToolError(t, callTool(t, sessionB, "ses_b", call.name, call.args), "не найден")
+	}
+	// Session A still uses its own bots and the rotated token did not replace them.
+	decodeResult(t, callTool(t, sessionA, "ses_a", "send_message", map[string]any{"text": "свой бот", "bot": "sales"}), &sendMessageResult{})
+	last := e.fake.Sent()[len(e.fake.Sent())-1]
+	if last.Token != salesToken {
+		t.Fatalf("A's sales bot token changed: %+v", last)
+	}
+	// Same session cannot add the same bot twice (nor another token for the same bot_id).
+	expectToolError(t, callTool(t, sessionA, "ses_a", "add_bot", map[string]any{"name": "sales2", "token": salesToken}), "уже добавлен")
+	expectToolError(t, callTool(t, sessionA, "ses_a", "add_bot", map[string]any{"name": "sales_rot", "token": "TOKEN_SALES_ROTATED"}), "уже добавлен в этой сессии")
+}
+
+func TestPrimaryBotReplacementRemovesOldBot(t *testing.T) {
+	e := newEnv(t, 30)
+	key := e.createKey(t, "k", nil)
+	session, rt := e.connect(t)
+	rt.set(key)
+	var list listBotsResult
+	decodeResult(t, callTool(t, session, "ses_a", "list_bots", map[string]any{}), &list)
+	if len(list.Bots) != 1 || list.Bots[0].BotID != 1001 || list.Bots[0].Name != "main" {
+		t.Fatalf("initial primary = %+v", list)
+	}
+
+	// Configure a new notification bot token with a different chat id.
+	const newChat = int64(555666777)
+	e.fake.AddBot("PRIMARY_NEW_TOKEN", 1010, "NewNotifyBot", chatID, newChat, true)
+	e.srv.cfg.PrimaryBotToken = "PRIMARY_NEW_TOKEN"
+	decodeResult(t, callTool(t, session, "ses_a", "list_bots", map[string]any{}), &list)
+	if len(list.Bots) != 1 || list.Bots[0].BotID != 1010 || list.Bots[0].Username != "NewNotifyBot" || !list.Bots[0].IsPrimary || !list.Bots[0].IsDefault {
+		t.Fatalf("replaced primary = %+v", list)
+	}
+	if _, err := e.st.FindBotByBotID(1001); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("old primary bot still stored: %v", err)
+	}
+	mainBot, _ := e.st.FindBot("ses_a", "main")
+	if mainBot == nil || mainBot.BotID != 1010 || mainBot.ChatID != newChat {
+		t.Fatalf("new primary bot = %+v", mainBot)
+	}
+	var out sendMessageResult
+	decodeResult(t, callTool(t, session, "ses_a", "send_message", map[string]any{"text": "новый основной"}), &out)
+	last := e.fake.Sent()[len(e.fake.Sent())-1]
+	if last.Token != "PRIMARY_NEW_TOKEN" || last.ChatID != newChat || out.ChatID != newChat {
+		t.Fatalf("send via new primary = %+v / %+v", out, last)
+	}
+}
+
 func TestAddBotValidationAndMakeDefault(t *testing.T) {
 	e := newEnv(t, 30)
 	key := e.createKey(t, "k", nil)
@@ -720,5 +823,5 @@ func TestAddBotValidationAndMakeDefault(t *testing.T) {
 	if add.Bot.Name != "other" || add.Bot.Username != "OtherBot" || add.Bot.IsDefault {
 		t.Fatalf("other bot = %+v", add.Bot)
 	}
-	expectToolError(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "other2", "token": "TOKEN_OTHER_BOT"}), "already added")
+	expectToolError(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "other2", "token": "TOKEN_OTHER_BOT"}), "уже добавлен")
 }

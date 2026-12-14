@@ -202,35 +202,24 @@ func (s *Server) addBot(ctx context.Context, req *mcp.CallToolRequest, in addBot
 	if !me.IsBot || me.ID == 0 || strings.TrimSpace(me.Username) == "" {
 		return nil, addBotResult{}, fmt.Errorf("токен не принадлежит Telegram-боту")
 	}
+	if s.isForbiddenBot(me.ID, me.Username) {
+		return nil, addBotResult{}, fmt.Errorf("бот @%s используется другим сервисом (например, todo-ботом) и не может быть подключён к уведомлениям", me.Username)
+	}
+	// A Telegram bot can belong to only one agent session globally.
+	if existing, err := s.st.FindBotByBotID(me.ID); err == nil {
+		if existing.OwnerSessionID != ac.SessionID {
+			return nil, addBotResult{}, fmt.Errorf("access denied: bot @%s is already owned by another agent session", me.Username)
+		}
+		return nil, addBotResult{}, fmt.Errorf("%w: бот @%s уже добавлен в этой сессии под именем %q", store.ErrInvalid, me.Username, existing.Name)
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, addBotResult{}, err
+	}
 
 	// Discover the chat id of THIS bot with the owner from the owner's own
 	// private message (/start or any text) to the new bot.
-	updatesCtx, updatesCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer updatesCancel()
-	updates, err := s.tg.GetUpdates(updatesCtx, token, 0, 0)
+	chatID, err := s.resolveOwnerChat(ctx, token, me.Username)
 	if err != nil {
-		return nil, addBotResult{}, fmt.Errorf("не удалось получить сообщения бота @%s: %v", me.Username, err)
-	}
-	var chatID int64
-	for _, u := range updates {
-		if u.Message == nil || u.Message.From == nil || u.Message.Chat == nil {
-			continue
-		}
-		if u.Message.From.ID != s.cfg.OwnerTelegramUserID {
-			continue // messages from other users are never used
-		}
-		if u.Message.Chat.Type != "private" {
-			continue // only a private chat with the owner is allowed
-		}
-		chatID = u.Message.Chat.ID
-	}
-	if chatID == 0 {
-		return nil, addBotResult{}, fmt.Errorf("бот @%s ещё не запущен пользователем: попросите пользователя открыть бота @%s и нажать /start (или отправить любое сообщение), затем повторите добавление", me.Username, me.Username)
-	}
-	chatCtx, chatCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer chatCancel()
-	if _, err := s.tg.GetChat(chatCtx, token, chatID); err != nil {
-		return nil, addBotResult{}, fmt.Errorf("не удалось проверить чат для бота @%s: %v", me.Username, err)
+		return nil, addBotResult{}, err
 	}
 	enc, err := secrets.Encrypt(s.cfg.EncKey, token)
 	if err != nil {
@@ -238,6 +227,9 @@ func (s *Server) addBot(ctx context.Context, req *mcp.CallToolRequest, in addBot
 	}
 	bot, err := s.st.AddBot(ac.SessionID, s.cfg.OwnerTelegramUserID, name, me.ID, me.Username, store.HashToken(token), enc, chatID, false, in.MakeDefault, s.now())
 	if err != nil {
+		if errors.Is(err, store.ErrInvalid) && strings.Contains(err.Error(), "already added") {
+			return nil, addBotResult{}, fmt.Errorf("access denied: %v", err)
+		}
 		return nil, addBotResult{}, err
 	}
 	return nil, addBotResult{Bot: botView(bot), Message: fmt.Sprintf("Бот @%s добавлен под именем %q", bot.Username, bot.Name)}, nil

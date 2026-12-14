@@ -10,16 +10,17 @@ import (
 )
 
 type Config struct {
-	TelegramToken       string
-	TelegramChatID      int64  // primary bot chat id (also the default owner user id)
-	TelegramUserID      int64  // owner Telegram user id used to match incoming messages
-	TelegramAPIBase     string // test/dev override of https://api.telegram.org
-	DBPath              string
-	ListenAddr          string
-	RateLimitPerMinute  int
-	TokenEncKeyHex      string
-	EncKey              []byte
-	OpenCodeServiceFile string
+	TelegramToken         string // optional primary notification bot token
+	TelegramUserID        int64  // required owner Telegram user id
+	TelegramAPIBase       string // test/dev override of https://api.telegram.org
+	DBPath                string
+	ListenAddr            string
+	RateLimitPerMinute    int
+	TokenEncKeyHex        string
+	EncKey                []byte
+	OpenCodeServiceFile   string
+	ForbiddenBotIDs       []int64
+	ForbiddenBotUsernames []string
 }
 
 func DefaultDBPath() string {
@@ -41,26 +42,32 @@ func LoadFrom(getenv func(string) string) (*Config, error) {
 		TokenEncKeyHex:      strings.TrimSpace(getenv("TOKEN_ENC_KEY")),
 		OpenCodeServiceFile: strings.TrimSpace(getenv("OPENCODE_SERVICE_FILE")),
 	}
-	if c.TelegramToken == "" {
-		return nil, fmt.Errorf("TELEGRAM_BOT_TOKEN is required")
+	rawUser := strings.TrimSpace(getenv("TELEGRAM_USER_ID"))
+	if rawUser == "" {
+		return nil, fmt.Errorf("TELEGRAM_USER_ID is required")
 	}
-	rawChat := strings.TrimSpace(getenv("TELEGRAM_CHAT_ID"))
-	if rawChat == "" {
-		return nil, fmt.Errorf("TELEGRAM_CHAT_ID is required")
+	userID, err := strconv.ParseInt(rawUser, 10, 64)
+	if err != nil || userID <= 0 {
+		return nil, fmt.Errorf("TELEGRAM_USER_ID must be a positive integer")
 	}
-	chatID, err := strconv.ParseInt(rawChat, 10, 64)
-	if err != nil || chatID == 0 {
-		return nil, fmt.Errorf("TELEGRAM_CHAT_ID must be a non-zero integer")
-	}
-	c.TelegramChatID = chatID
+	c.TelegramUserID = userID
 
-	c.TelegramUserID = chatID
-	if rawUser := strings.TrimSpace(getenv("TELEGRAM_USER_ID")); rawUser != "" {
-		uid, err := strconv.ParseInt(rawUser, 10, 64)
-		if err != nil || uid <= 0 {
-			return nil, fmt.Errorf("TELEGRAM_USER_ID must be a positive integer")
+	for _, part := range strings.Split(getenv("FORBIDDEN_BOT_IDS"), ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
 		}
-		c.TelegramUserID = uid
+		id, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("FORBIDDEN_BOT_IDS must be a comma-separated list of positive integers")
+		}
+		c.ForbiddenBotIDs = append(c.ForbiddenBotIDs, id)
+	}
+	for _, part := range strings.Split(getenv("FORBIDDEN_BOT_USERNAMES"), ",") {
+		part = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(part), "@"))
+		if part != "" {
+			c.ForbiddenBotUsernames = append(c.ForbiddenBotUsernames, part)
+		}
 	}
 
 	if c.DBPath == "" {

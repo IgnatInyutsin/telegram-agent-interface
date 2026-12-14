@@ -51,6 +51,7 @@ type Bot struct {
 	Name                string     `json:"name"`
 	BotID               int64      `json:"bot_id"`
 	Username            string     `json:"username"`
+	TokenHash           string     `json:"-"`
 	TokenEncrypted      string     `json:"-"`
 	ChatID              int64      `json:"chat_id"`
 	IsDefault           bool       `json:"is_default"`
@@ -518,6 +519,7 @@ func scanBot(sc interface{ Scan(...any) error }) (*Bot, error) {
 	if err := sc.Scan(&b.ID, &b.OwnerSessionID, &b.OwnerTelegramUserID, &b.Name, &b.BotID, &b.Username, &tokenHash, &enc, &b.ChatID, &defaultInt, &prim, &created, &lastUsed); err != nil {
 		return nil, err
 	}
+	b.TokenHash = tokenHash
 	b.TokenEncrypted = enc
 	b.IsDefault = defaultInt != 0
 	b.IsPrimary = prim != 0
@@ -574,7 +576,8 @@ func (s *Store) AddBot(ownerSessionID string, ownerTelegramUserID int64, name st
 	if exists > 0 {
 		return nil, fmt.Errorf("%w: this bot token is already added", ErrInvalid)
 	}
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM bots WHERE owner_session_id = ? AND bot_id = ?`, ownerSessionID, botID).Scan(&exists); err != nil {
+	// A Telegram bot (bot_id) can belong to only one session globally.
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM bots WHERE bot_id = ?`, botID).Scan(&exists); err != nil {
 		return nil, err
 	}
 	if exists > 0 {
@@ -619,6 +622,46 @@ func (s *Store) GetBotByID(id int64) (*Bot, error) {
 		return nil, fmt.Errorf("%w: bot %d", ErrNotFound, id)
 	}
 	return b, err
+}
+
+// FindBotByBotID looks up a bot globally (across all sessions) by its Telegram bot id.
+func (s *Store) FindBotByBotID(botID int64) (*Bot, error) {
+	b, err := scanBot(s.db.QueryRow(`SELECT `+botColumns+` FROM bots WHERE bot_id = ?`, botID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: bot %d", ErrNotFound, botID)
+	}
+	return b, err
+}
+
+// ListPrimaryBots returns all primary bots (normally at most one).
+func (s *Store) ListPrimaryBots() ([]*Bot, error) {
+	rows, err := s.db.Query(`SELECT ` + botColumns + ` FROM bots WHERE is_primary = 1 ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Bot{}
+	for rows.Next() {
+		b, err := scanBot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// DeleteBotByID removes a bot row unconditionally (admin/system use).
+func (s *Store) DeleteBotByID(id int64) error {
+	res, err := s.db.Exec(`DELETE FROM bots WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("%w: bot %d", ErrNotFound, id)
+	}
+	return nil
 }
 
 // ListBots returns the active bots of the owner session, default first.
@@ -699,12 +742,12 @@ func (s *Store) SetDefaultBot(ownerSessionID, selector string, now time.Time) (*
 		return nil, err
 	}
 	rows.Close()
-	if len(bots) == 0 {
-		return nil, fmt.Errorf("%w: у сессии пока нет ботов", ErrNotFound)
-	}
 	selector = strings.TrimSpace(selector)
 	if selector == "" {
 		return nil, fmt.Errorf("%w: bot is required", ErrInvalid)
+	}
+	if len(bots) == 0 {
+		return nil, fmt.Errorf("%w: бот %q не найден (у сессии пока нет ботов)", ErrNotFound, selector)
 	}
 	selLower := strings.ToLower(selector)
 	selUser := strings.ToLower(strings.TrimPrefix(selector, "@"))

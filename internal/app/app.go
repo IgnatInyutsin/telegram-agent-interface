@@ -34,12 +34,21 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	resolver := opencode.NewHTTPResolver(cfg.OpenCodeServiceFile, httpClient, 5*time.Minute, time.Now)
 	tgClient := telegram.NewClient(cfg.TelegramAPIBase, httpClient)
+	forbidIDs := make(map[int64]bool, len(cfg.ForbiddenBotIDs))
+	for _, id := range cfg.ForbiddenBotIDs {
+		forbidIDs[id] = true
+	}
+	forbidUsers := make(map[string]bool, len(cfg.ForbiddenBotUsernames))
+	for _, u := range cfg.ForbiddenBotUsernames {
+		forbidUsers[u] = true
+	}
 	srv := mcpserver.New(st, tgClient, mcpserver.Config{
-		PrimaryBotToken:     cfg.TelegramToken,
-		PrimaryBotChatID:    cfg.TelegramChatID,
-		OwnerTelegramUserID: cfg.TelegramUserID,
-		EncKey:              cfg.EncKey,
-		RateLimitPerMinute:  cfg.RateLimitPerMinute,
+		PrimaryBotToken:       cfg.TelegramToken,
+		OwnerTelegramUserID:   cfg.TelegramUserID,
+		EncKey:                cfg.EncKey,
+		RateLimitPerMinute:    cfg.RateLimitPerMinute,
+		ForbiddenBotIDs:       forbidIDs,
+		ForbiddenBotUsernames: forbidUsers,
 	}, resolver, time.Now, logger)
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)

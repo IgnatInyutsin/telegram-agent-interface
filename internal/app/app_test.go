@@ -93,7 +93,6 @@ func TestServiceEndToEnd(t *testing.T) {
 	addr := freeAddr(t)
 	cfg := &config.Config{
 		TelegramToken:       primaryToken,
-		TelegramChatID:      chatID,
 		TelegramUserID:      280381658,
 		TelegramAPIBase:     fakeTG.URL(),
 		DBPath:              filepath.Join(dir, "agents.db"),

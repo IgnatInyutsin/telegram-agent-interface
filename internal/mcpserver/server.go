@@ -19,11 +19,12 @@ import (
 )
 
 type Config struct {
-	PrimaryBotToken     string
-	PrimaryBotChatID    int64 // chat id of the primary bot (from env)
-	OwnerTelegramUserID int64 // Telegram user id of the owner; only this user's messages are used
-	EncKey              []byte
-	RateLimitPerMinute  int
+	PrimaryBotToken       string // optional; if empty, bots are added by agents via add_bot
+	OwnerTelegramUserID   int64  // Telegram user id of the owner; only this user's messages are used
+	EncKey                []byte
+	RateLimitPerMinute    int
+	ForbiddenBotIDs       map[int64]bool
+	ForbiddenBotUsernames map[string]bool
 }
 
 // Server is the MCP endpoint that lets a bound OpenCode session send Telegram
@@ -273,27 +274,103 @@ func (s *Server) sessionTitle(ctx context.Context, sessionID string) string {
 	return strings.TrimSpace(title)
 }
 
-// ensurePrimaryBot stores the env-configured main bot for the first session.
+// isForbiddenBot reports whether a bot belongs to another service (e.g. the
+// todo bot) and therefore must never be added to the notification interface.
+func (s *Server) isForbiddenBot(botID int64, username string) bool {
+	if s.cfg.ForbiddenBotIDs != nil && s.cfg.ForbiddenBotIDs[botID] {
+		return true
+	}
+	u := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	return u != "" && s.cfg.ForbiddenBotUsernames[u]
+}
+
+// resolveOwnerChat discovers the chat id of a specific bot from the owner's own
+// private message (/start or any text) to that bot and verifies it via getChat.
+// Messages from other users and group chats are ignored.
+func (s *Server) resolveOwnerChat(ctx context.Context, token, username string) (int64, error) {
+	display := "нового бота"
+	if strings.TrimSpace(username) != "" {
+		display = "@" + strings.TrimPrefix(strings.TrimSpace(username), "@")
+	}
+	uctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	updates, err := s.tg.GetUpdates(uctx, token, 0, 0)
+	if err != nil {
+		return 0, fmt.Errorf("не удалось получить сообщения бота %s: %v", display, err)
+	}
+	var chatID int64
+	for _, u := range updates {
+		if u.Message == nil || u.Message.From == nil || u.Message.Chat == nil {
+			continue
+		}
+		if u.Message.From.ID != s.cfg.OwnerTelegramUserID {
+			continue // messages from other users are never used
+		}
+		if u.Message.Chat.Type != "private" {
+			continue // only a private chat with the owner is allowed
+		}
+		chatID = u.Message.Chat.ID
+	}
+	if chatID == 0 {
+		return 0, fmt.Errorf("бот %s ещё не запущен пользователем: попросите пользователя открыть %s и нажать /start (или отправить любое сообщение), затем повторите добавление", display, display)
+	}
+	cctx, cancel2 := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel2()
+	if _, err := s.tg.GetChat(cctx, token, chatID); err != nil {
+		return 0, fmt.Errorf("не удалось проверить чат для бота %s: %v", display, err)
+	}
+	return chatID, nil
+}
+
+// ensurePrimaryBot optionally seeds/replaces the env-configured primary
+// notification bot. If no primary token is configured this is a no-op and
+// agents add their own bots via add_bot. When the configured token changes,
+// the old primary bot is removed so it can never be used again.
 func (s *Server) ensurePrimaryBot(ctx context.Context, sessionID string, now time.Time) error {
-	n, err := s.st.CountBots()
+	token := strings.TrimSpace(s.cfg.PrimaryBotToken)
+	if token == "" {
+		return nil
+	}
+	targetHash := store.HashToken(token)
+	primaries, err := s.st.ListPrimaryBots()
 	if err != nil {
 		return err
 	}
-	if n > 0 {
-		return nil
+	for _, b := range primaries {
+		if b.TokenHash == targetHash {
+			return nil
+		}
 	}
-	me, err := s.tg.GetMe(ctx, s.cfg.PrimaryBotToken)
+	ownerSession := sessionID
+	if len(primaries) > 0 {
+		ownerSession = primaries[0].OwnerSessionID
+		// Remove the obsolete primary bot (e.g. an old todo bot token).
+		for _, b := range primaries {
+			if err := s.st.DeleteBotByID(b.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		s.logger.Info("replacing obsolete primary bot", "old_bot_id", primaries[0].BotID, "session_id", ownerSession)
+	}
+	me, err := s.tg.GetMe(ctx, token)
 	if err != nil {
 		return fmt.Errorf("cannot verify primary bot token: %v", err)
 	}
-	if !me.IsBot || me.ID == 0 {
+	if !me.IsBot || me.ID == 0 || strings.TrimSpace(me.Username) == "" {
 		return fmt.Errorf("primary bot token is not a bot")
 	}
-	enc, err := secrets.Encrypt(s.cfg.EncKey, s.cfg.PrimaryBotToken)
+	if s.isForbiddenBot(me.ID, me.Username) {
+		return fmt.Errorf("основной бот @%s запрещён: он используется другим сервисом и не может отправлять уведомления", me.Username)
+	}
+	chatID, err := s.resolveOwnerChat(ctx, token, me.Username)
+	if err != nil {
+		return fmt.Errorf("cannot resolve primary bot chat: %w", err)
+	}
+	enc, err := secrets.Encrypt(s.cfg.EncKey, token)
 	if err != nil {
 		return fmt.Errorf("encrypt primary bot token: %w", err)
 	}
-	_, err = s.st.AddBot(sessionID, s.cfg.OwnerTelegramUserID, "main", me.ID, me.Username, store.HashToken(s.cfg.PrimaryBotToken), enc, s.cfg.PrimaryBotChatID, true, false, now)
+	_, err = s.st.AddBot(ownerSession, s.cfg.OwnerTelegramUserID, "main", me.ID, me.Username, targetHash, enc, chatID, true, true, now)
 	if err != nil {
 		return fmt.Errorf("store primary bot: %w", err)
 	}
