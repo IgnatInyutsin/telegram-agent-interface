@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -81,9 +82,9 @@ func newEnv(t *testing.T, rateLimit int) *testEnv {
 
 	fake := telegramtest.New()
 	t.Cleanup(fake.Close)
-	fake.AddBot(primaryToken, 1001, "MainBot", chatID, true)
-	fake.AddBot(salesToken, 1002, "SalesBot", chatID, true)
-	fake.AddBot(notStartedTok, 1003, "NewBot", chatID, false)
+	fake.AddBot(primaryToken, 1001, "MainBot", chatID, chatID, true)
+	fake.AddBot(salesToken, 1002, "SalesBot", chatID, chatID, true)
+	fake.AddBot(notStartedTok, 1003, "NewBot", chatID, chatID, false)
 
 	resolver := opencodetest.NewFakeResolver()
 	resolver.Set("ses_a", "Агент А")
@@ -100,10 +101,11 @@ func newEnv(t *testing.T, rateLimit int) *testEnv {
 	e.setNow(time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC))
 
 	cfg := Config{
-		PrimaryBotToken:    primaryToken,
-		PrimaryBotChatID:   chatID,
-		EncKey:             encKey,
-		RateLimitPerMinute: rateLimit,
+		PrimaryBotToken:     primaryToken,
+		PrimaryBotChatID:    chatID,
+		OwnerTelegramUserID: chatID,
+		EncKey:              encKey,
+		RateLimitPerMinute:  rateLimit,
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tgClient := telegram.NewClient(fake.URL(), &http.Client{Timeout: 5 * time.Second})
@@ -605,6 +607,77 @@ func TestAddBotListSelectDefaultRemove(t *testing.T) {
 	}
 }
 
+func TestAddBotPerBotChatIDAndOwnerUser(t *testing.T) {
+	e := newEnv(t, 30)
+	key := e.createKey(t, "k", nil)
+	session, rt := e.connect(t)
+	rt.set(key)
+	decodeResult(t, callTool(t, session, "ses_a", "list_bots", map[string]any{}), &listBotsResult{})
+
+	// Owner user is persisted and the primary bot is linked to the owner with its own chat id.
+	users, err := e.st.ListUsers()
+	if err != nil || len(users) != 1 || users[0].TelegramUserID != chatID {
+		t.Fatalf("users = %+v, %v", users, err)
+	}
+	mainBot, _ := e.st.FindBot("ses_a", "main")
+	if mainBot.OwnerTelegramUserID != chatID || mainBot.ChatID != chatID {
+		t.Fatalf("main bot = %+v", mainBot)
+	}
+
+	// A new bot has its OWN chat id with the owner, different from the primary bot's chat id.
+	const diffChatID = int64(777000111)
+	e.fake.AddBot("TOKEN_DIFF", 1005, "DiffBot", chatID, diffChatID, true)
+	var add addBotResult
+	decodeResult(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "diff", "token": "TOKEN_DIFF"}), &add)
+	if add.Bot.Name != "diff" || add.Bot.Username != "DiffBot" {
+		t.Fatalf("added diff bot = %+v", add.Bot)
+	}
+	diffBot, err := e.st.FindBot("ses_a", "diff")
+	if err != nil || diffBot.ChatID != diffChatID || diffBot.OwnerTelegramUserID != chatID {
+		t.Fatalf("diff bot stored = %+v, %v", diffBot, err)
+	}
+	var out sendMessageResult
+	decodeResult(t, callTool(t, session, "ses_a", "send_message", map[string]any{"text": "через diff", "bot": "diff"}), &out)
+	if out.ChatID != diffChatID || out.Bot != "diff" {
+		t.Fatalf("send via diff result = %+v", out)
+	}
+	last := e.fake.Sent()[len(e.fake.Sent())-1]
+	if last.Token != "TOKEN_DIFF" || last.ChatID != diffChatID || last.Text != "через diff" {
+		t.Fatalf("diff send = %+v", last)
+	}
+	// The primary bot still sends to its own chat id.
+	decodeResult(t, callTool(t, session, "ses_a", "send_message", map[string]any{"text": "через main"}), &out)
+	if out.ChatID != chatID || e.fake.Sent()[len(e.fake.Sent())-1].ChatID != chatID {
+		t.Fatalf("main send = %+v", out)
+	}
+
+	// Messages from another user or from a group are ignored when discovering chat id.
+	const foreignOwnerChat = int64(888777)
+	e.fake.AddBot("TOKEN_FOREIGN", 1006, "ForeignBot", chatID, foreignOwnerChat, false)
+	e.fake.QueueUpdate("TOKEN_FOREIGN", 999999999, 111222333, "private", "/start") // another user
+	expectToolError(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "foreign", "token": "TOKEN_FOREIGN"}), "ещё не запущен", "@ForeignBot", "/start")
+	e.fake.QueueUpdate("TOKEN_FOREIGN", chatID, -100123456, "group", "/start") // owner, but a group chat
+	expectToolError(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "foreign", "token": "TOKEN_FOREIGN"}), "ещё не запущен")
+	if _, err := e.st.FindBot("ses_a", "foreign"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("foreign bot must not be stored: %v", err)
+	}
+
+	// Once the owner privately starts the bot, its owner chat id is discovered and stored.
+	e.fake.MarkStarted("TOKEN_FOREIGN", chatID, foreignOwnerChat)
+	decodeResult(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "foreign", "token": "TOKEN_FOREIGN"}), &add)
+	if add.Bot.Name != "foreign" || add.Bot.Username != "ForeignBot" {
+		t.Fatalf("foreign bot added = %+v", add.Bot)
+	}
+	stored, _ := e.st.FindBot("ses_a", "foreign")
+	if stored.ChatID != foreignOwnerChat || stored.OwnerTelegramUserID != chatID {
+		t.Fatalf("foreign bot stored = %+v", stored)
+	}
+	decodeResult(t, callTool(t, session, "ses_a", "send_message", map[string]any{"text": "owner private", "bot": "@foreignbot"}), &out)
+	if out.ChatID != foreignOwnerChat || e.fake.Sent()[len(e.fake.Sent())-1].ChatID != foreignOwnerChat {
+		t.Fatalf("foreign send result = %+v, sent=%+v", out, e.fake.Sent()[len(e.fake.Sent())-1])
+	}
+}
+
 func TestAddBotValidationAndMakeDefault(t *testing.T) {
 	e := newEnv(t, 30)
 	key := e.createKey(t, "k", nil)
@@ -641,7 +714,7 @@ func TestAddBotValidationAndMakeDefault(t *testing.T) {
 		t.Fatalf("make_default bot = %+v", add.Bot)
 	}
 	// Register another valid started bot token for duplicate-name/token tests.
-	e.fake.AddBot("TOKEN_OTHER_BOT", 1004, "OtherBot", chatID, true)
+	e.fake.AddBot("TOKEN_OTHER_BOT", 1004, "OtherBot", chatID, chatID, true)
 	expectToolError(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "SALES", "token": "TOKEN_OTHER_BOT"}), "already exists")
 	decodeResult(t, callTool(t, session, "ses_a", "add_bot", map[string]any{"name": "other", "token": "TOKEN_OTHER_BOT"}), &add)
 	if add.Bot.Name != "other" || add.Bot.Username != "OtherBot" || add.Bot.IsDefault {

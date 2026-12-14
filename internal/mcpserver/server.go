@@ -19,10 +19,11 @@ import (
 )
 
 type Config struct {
-	PrimaryBotToken    string
-	PrimaryBotChatID   int64
-	EncKey             []byte
-	RateLimitPerMinute int
+	PrimaryBotToken     string
+	PrimaryBotChatID    int64 // chat id of the primary bot (from env)
+	OwnerTelegramUserID int64 // Telegram user id of the owner; only this user's messages are used
+	EncKey              []byte
+	RateLimitPerMinute  int
 }
 
 // Server is the MCP endpoint that lets a bound OpenCode session send Telegram
@@ -170,6 +171,9 @@ func (s *Server) authenticate(ctx context.Context, req *mcp.CallToolRequest) (*a
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 	now := s.now()
+	if err := s.st.EnsureUser(s.cfg.OwnerTelegramUserID, now); err != nil {
+		return nil, fmt.Errorf("owner user is not configured: %w", err)
+	}
 
 	var key *store.APIKey
 	if token != "" {
@@ -289,7 +293,7 @@ func (s *Server) ensurePrimaryBot(ctx context.Context, sessionID string, now tim
 	if err != nil {
 		return fmt.Errorf("encrypt primary bot token: %w", err)
 	}
-	_, err = s.st.AddBot(sessionID, "main", me.ID, me.Username, store.HashToken(s.cfg.PrimaryBotToken), enc, s.cfg.PrimaryBotChatID, true, false, now)
+	_, err = s.st.AddBot(sessionID, s.cfg.OwnerTelegramUserID, "main", me.ID, me.Username, store.HashToken(s.cfg.PrimaryBotToken), enc, s.cfg.PrimaryBotChatID, true, false, now)
 	if err != nil {
 		return fmt.Errorf("store primary bot: %w", err)
 	}

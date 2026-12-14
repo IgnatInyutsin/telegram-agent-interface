@@ -43,9 +43,16 @@ type Chat struct {
 }
 
 type Message struct {
-	MessageID int64 `json:"message_id"`
-	Date      int64 `json:"date"`
-	Chat      *Chat `json:"chat"`
+	MessageID int64  `json:"message_id"`
+	From      *User  `json:"from,omitempty"`
+	Chat      *Chat  `json:"chat"`
+	Date      int64  `json:"date"`
+	Text      string `json:"text,omitempty"`
+}
+
+type Update struct {
+	UpdateID int64    `json:"update_id"`
+	Message  *Message `json:"message,omitempty"`
 }
 
 type APIError struct {
@@ -134,6 +141,23 @@ func (c *Client) GetChat(ctx context.Context, token string, chatID int64) (*Chat
 		return nil, err
 	}
 	return &ch, nil
+}
+
+type getUpdatesParams struct {
+	Offset         int64    `json:"offset,omitempty"`
+	Timeout        int      `json:"timeout,omitempty"`
+	AllowedUpdates []string `json:"allowed_updates,omitempty"`
+}
+
+// GetUpdates fetches pending updates for the bot (used once when adding a new
+// bot to discover the owner's chat id from their /start message).
+func (c *Client) GetUpdates(ctx context.Context, token string, offset int64, timeoutSec int) ([]Update, error) {
+	var updates []Update
+	params := getUpdatesParams{Offset: offset, Timeout: timeoutSec, AllowedUpdates: []string{"message"}}
+	if err := c.call(ctx, token, "getUpdates", params, &updates); err != nil {
+		return nil, err
+	}
+	return updates, nil
 }
 
 type sendMessageParams struct {

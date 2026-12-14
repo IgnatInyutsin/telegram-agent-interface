@@ -12,7 +12,6 @@ import (
 
 	"github.com/ignat/telegram-agent-interface/internal/secrets"
 	"github.com/ignat/telegram-agent-interface/internal/store"
-	"github.com/ignat/telegram-agent-interface/internal/telegram"
 )
 
 const maxMessageRunes = 4096
@@ -57,8 +56,9 @@ func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "add_bot",
 		Description: "Register an additional Telegram bot for this OpenCode session so notifications can be sent through it. " +
-			"Pass the bot token from BotFather; it is validated via Telegram getMe/getChat, stored encrypted and never returned. " +
-			"The user must have pressed /start in the new bot before adding it. Only the current session can use or remove this bot.",
+			"Pass the bot token from BotFather; it is validated via Telegram getMe/getUpdates/getChat, stored encrypted and never returned. " +
+			"The user must have pressed /start in the new bot before adding it; the bot's own private chat id with the owner is discovered " +
+			"from that message and stored per bot (the agent cannot choose a recipient). Only the current session can use or remove this bot.",
 	}, s.addBot)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
@@ -134,6 +134,9 @@ func (s *Server) sendMessage(ctx context.Context, req *mcp.CallToolRequest, in s
 		}
 		return nil, sendMessageResult{}, err
 	}
+	if bot.OwnerTelegramUserID != s.cfg.OwnerTelegramUserID {
+		return nil, sendMessageResult{}, fmt.Errorf("access denied: bot %q is not bound to this user", bot.Name)
+	}
 	token, err := secrets.Decrypt(s.cfg.EncKey, bot.TokenEncrypted)
 	if err != nil {
 		return nil, sendMessageResult{}, fmt.Errorf("cannot decrypt stored token for bot %q", bot.Name)
@@ -199,20 +202,41 @@ func (s *Server) addBot(ctx context.Context, req *mcp.CallToolRequest, in addBot
 	if !me.IsBot || me.ID == 0 || strings.TrimSpace(me.Username) == "" {
 		return nil, addBotResult{}, fmt.Errorf("токен не принадлежит Telegram-боту")
 	}
+
+	// Discover the chat id of THIS bot with the owner from the owner's own
+	// private message (/start or any text) to the new bot.
+	updatesCtx, updatesCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer updatesCancel()
+	updates, err := s.tg.GetUpdates(updatesCtx, token, 0, 0)
+	if err != nil {
+		return nil, addBotResult{}, fmt.Errorf("не удалось получить сообщения бота @%s: %v", me.Username, err)
+	}
+	var chatID int64
+	for _, u := range updates {
+		if u.Message == nil || u.Message.From == nil || u.Message.Chat == nil {
+			continue
+		}
+		if u.Message.From.ID != s.cfg.OwnerTelegramUserID {
+			continue // messages from other users are never used
+		}
+		if u.Message.Chat.Type != "private" {
+			continue // only a private chat with the owner is allowed
+		}
+		chatID = u.Message.Chat.ID
+	}
+	if chatID == 0 {
+		return nil, addBotResult{}, fmt.Errorf("бот @%s ещё не запущен пользователем: попросите пользователя открыть бота @%s и нажать /start (или отправить любое сообщение), затем повторите добавление", me.Username, me.Username)
+	}
 	chatCtx, chatCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer chatCancel()
-	if _, err := s.tg.GetChat(chatCtx, token, s.cfg.PrimaryBotChatID); err != nil {
-		var apiErr *telegram.APIError
-		if errors.As(err, &apiErr) && (apiErr.Code == 400 || apiErr.Code == 403) && strings.Contains(strings.ToLower(apiErr.Description), "chat not found") {
-			return nil, addBotResult{}, fmt.Errorf("бот @%s ещё не запущен пользователем: попросите пользователя открыть бота и нажать /start, затем повторите добавление", me.Username)
-		}
+	if _, err := s.tg.GetChat(chatCtx, token, chatID); err != nil {
 		return nil, addBotResult{}, fmt.Errorf("не удалось проверить чат для бота @%s: %v", me.Username, err)
 	}
 	enc, err := secrets.Encrypt(s.cfg.EncKey, token)
 	if err != nil {
 		return nil, addBotResult{}, fmt.Errorf("не удалось зашифровать токен бота")
 	}
-	bot, err := s.st.AddBot(ac.SessionID, name, me.ID, me.Username, store.HashToken(token), enc, s.cfg.PrimaryBotChatID, false, in.MakeDefault, s.now())
+	bot, err := s.st.AddBot(ac.SessionID, s.cfg.OwnerTelegramUserID, name, me.ID, me.Username, store.HashToken(token), enc, chatID, false, in.MakeDefault, s.now())
 	if err != nil {
 		return nil, addBotResult{}, err
 	}

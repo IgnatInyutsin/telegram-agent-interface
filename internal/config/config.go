@@ -11,7 +11,8 @@ import (
 
 type Config struct {
 	TelegramToken       string
-	TelegramChatID      int64
+	TelegramChatID      int64  // primary bot chat id (also the default owner user id)
+	TelegramUserID      int64  // owner Telegram user id used to match incoming messages
 	TelegramAPIBase     string // test/dev override of https://api.telegram.org
 	DBPath              string
 	ListenAddr          string
@@ -52,6 +53,15 @@ func LoadFrom(getenv func(string) string) (*Config, error) {
 		return nil, fmt.Errorf("TELEGRAM_CHAT_ID must be a non-zero integer")
 	}
 	c.TelegramChatID = chatID
+
+	c.TelegramUserID = chatID
+	if rawUser := strings.TrimSpace(getenv("TELEGRAM_USER_ID")); rawUser != "" {
+		uid, err := strconv.ParseInt(rawUser, 10, 64)
+		if err != nil || uid <= 0 {
+			return nil, fmt.Errorf("TELEGRAM_USER_ID must be a positive integer")
+		}
+		c.TelegramUserID = uid
+	}
 
 	if c.DBPath == "" {
 		c.DBPath = DefaultDBPath()

@@ -27,15 +27,19 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		return err
 	}
 	defer st.Close()
+	if err := st.EnsureUser(cfg.TelegramUserID, time.Now().UTC()); err != nil {
+		return fmt.Errorf("seed owner user: %w", err)
+	}
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	resolver := opencode.NewHTTPResolver(cfg.OpenCodeServiceFile, httpClient, 5*time.Minute, time.Now)
 	tgClient := telegram.NewClient(cfg.TelegramAPIBase, httpClient)
 	srv := mcpserver.New(st, tgClient, mcpserver.Config{
-		PrimaryBotToken:    cfg.TelegramToken,
-		PrimaryBotChatID:   cfg.TelegramChatID,
-		EncKey:             cfg.EncKey,
-		RateLimitPerMinute: cfg.RateLimitPerMinute,
+		PrimaryBotToken:     cfg.TelegramToken,
+		PrimaryBotChatID:    cfg.TelegramChatID,
+		OwnerTelegramUserID: cfg.TelegramUserID,
+		EncKey:              cfg.EncKey,
+		RateLimitPerMinute:  cfg.RateLimitPerMinute,
 	}, resolver, time.Now, logger)
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)

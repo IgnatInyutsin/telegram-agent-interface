@@ -14,7 +14,8 @@ Go, один бинарник, SQLite, без планировщика и без
   - Повторные вызовы из этой же сессии работают **без заголовка Authorization**.
   - Другая сессия без ключа получает отказ; с чужим/уже привязанным ключом — тоже отказ.
   - Имя/название сессии (из OpenCode API) обновляется при вызовах, но владение определяется только `session_id`, поэтому переименование сессии ничего не ломает.
-- **Боты принадлежат сессии.** Основной бот из env (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`) закрепляется за первой авторизованной сессией как `main` (default, primary). Агент может добавить другие боты через `add_bot`; они видны и доступны только его сессии.
+- **Владелец и боты.** Ваш Telegram user ID (`TELEGRAM_USER_ID`, по умолчанию совпадает с `TELEGRAM_CHAT_ID`) закрепляется в таблице `users` как единственный владелец; каждый бот привязан к этому пользователю (`owner_telegram_user_id`). Основной бот из env (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`) закрепляется за первой авторизованной сессией как `main` (default, primary). Агент может добавить другие боты через `add_bot`; они видны и доступны только его сессии.
+- **`chat_id` у каждого бота свой.** При `add_bot` сервер вызывает `getUpdates` у нового бота и берёт `message.chat.id` только из приватного сообщения от владельца (`message.from.id == TELEGRAM_USER_ID`); сообщения других пользователей и группы игнорируются. Без сообщения от владельца (например, `/start`) бот не добавляется. Получатель всегда один — владелец; в MCP нельзя указать произвольный `chat_id`.
 - **Токены ботов** шифруются AES-256-GCM (`TOKEN_ENC_KEY` в env) и никогда не возвращаются в ответах, ошибках и логах.
 
 ## Инструменты MCP
@@ -47,7 +48,8 @@ telegram-agent-interface run                                  # запуск MCP
 | Переменная | Обязательно | По умолчанию | Описание |
 |---|---|---|---|
 | `TELEGRAM_BOT_TOKEN` | да | — | токен основного бота от @BotFather |
-| `TELEGRAM_CHAT_ID` | да | — | ваш Telegram chat_id (фиксированный получатель) |
+| `TELEGRAM_CHAT_ID` | да | — | chat_id основного бота (ваш приватный чат с ним) |
+| `TELEGRAM_USER_ID` | нет | = `TELEGRAM_CHAT_ID` | ваш Telegram user ID — владелец; по нему ищется сообщение владельца новому боту |
 | `TOKEN_ENC_KEY` | да | — | 64 hex-символа (32 байта) для AES-256-GCM шифрования токенов ботов |
 | `DB_PATH` | нет | `~/.local/share/telegram-agent-interface/agents.db` | файл SQLite |
 | `LISTEN_ADDR` | нет | `127.0.0.1:8788` | адрес MCP-сервера |
@@ -62,7 +64,8 @@ telegram-agent-interface run                                  # запуск MCP
 `agents.db` (права `600`):
 - `api_keys` — хеши API-ключей и привязка к `bound_session_id`, активность, отзыв;
 - `sessions` — `session_id`, `display_name` (название сессии OpenCode), время;
-- `bots` — боты сессии: имя, `bot_id`, `@username`, `token_hash`, `token_encrypted`, `chat_id`, `is_default`, `is_primary`;
+- `users` — закреплённый владелец: `telegram_user_id`;
+- `bots` — боты сессии: имя, `bot_id`, `@username`, `token_hash`, `token_encrypted`, `owner_telegram_user_id`, `chat_id` (свой для каждого бота), `is_default`, `is_primary`;
 - `usage_log` — кто (`session_id`) и через какого бота что отправил, `message_id` Telegram.
 
 Plaintext-токены ботов в БД не хранятся.

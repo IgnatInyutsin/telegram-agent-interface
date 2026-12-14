@@ -10,10 +10,22 @@ import (
 	"time"
 )
 
+type fakeUpdate struct {
+	ID     int64
+	FromID int64
+	ChatID int64
+	Type   string
+	Text   string
+}
+
 type fakeBot struct {
 	ID       int64
 	Username string
-	Chats    map[int64]bool
+	UserID   int64 // Telegram user id that started the bot
+	ChatID   int64 // chat id of the private chat with that user for this bot
+	Started  bool
+	Updates  []fakeUpdate
+	NextUpd  int64
 }
 
 type SentMessage struct {
@@ -37,6 +49,7 @@ type Fake struct {
 	nextMsgID    int64
 	getMeCalls   int
 	getChatCalls int
+	updateCalls  int
 }
 
 func New() *Fake {
@@ -48,23 +61,42 @@ func New() *Fake {
 func (f *Fake) URL() string { return f.server.URL }
 func (f *Fake) Close()      { f.server.Close() }
 
-// AddBot registers a valid bot token. If chatStarted is true the user is
-// considered to have pressed /start for chatID (use 0 to mark no chats yet).
-func (f *Fake) AddBot(token string, id int64, username string, chatID int64, chatStarted bool) {
+// AddBot registers a valid bot token and (if started) a /start message from
+// userID in a private chat with chatID. chatID is the chat id for this bot and
+// may differ from userID.
+func (f *Fake) AddBot(token string, id int64, username string, userID, chatID int64, started bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	b := &fakeBot{ID: id, Username: username, Chats: map[int64]bool{}}
-	if chatStarted && chatID != 0 {
-		b.Chats[chatID] = true
+	b := &fakeBot{ID: id, Username: username, UserID: userID, ChatID: chatID, Started: started, NextUpd: 1}
+	if started {
+		b.Updates = append(b.Updates, fakeUpdate{ID: 1, FromID: userID, ChatID: chatID, Type: "private", Text: "/start"})
+		b.NextUpd = 2
 	}
 	f.bots[token] = b
 }
 
-func (f *Fake) SetChatStarted(token string, chatID int64) {
+// QueueUpdate appends an incoming message update for a bot (for example from
+// another user or after the user presses /start later).
+func (f *Fake) QueueUpdate(token string, fromID, chatID int64, chatType, text string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if b, ok := f.bots[token]; ok {
-		b.Chats[chatID] = true
+		b.Updates = append(b.Updates, fakeUpdate{ID: b.NextUpd, FromID: fromID, ChatID: chatID, Type: chatType, Text: text})
+		b.NextUpd++
+	}
+}
+
+// MarkStarted marks the owner's chat as started (and adds a /start update if absent).
+func (f *Fake) MarkStarted(token string, userID, chatID int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if b, ok := f.bots[token]; ok {
+		b.Started = true
+		if b.ChatID == 0 {
+			b.ChatID = chatID
+		}
+		b.Updates = append(b.Updates, fakeUpdate{ID: b.NextUpd, FromID: userID, ChatID: chatID, Type: "private", Text: "/start"})
+		b.NextUpd++
 	}
 }
 
@@ -97,6 +129,12 @@ func (f *Fake) GetChatCalls() int {
 	return f.getChatCalls
 }
 
+func (f *Fake) GetUpdatesCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.updateCalls
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -116,7 +154,6 @@ func (f *Fake) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	// Path: /bot<token>/<method>
 	p := strings.TrimPrefix(r.URL.Path, "/")
 	parts := strings.SplitN(p, "/", 2)
 	if len(parts) != 2 || !strings.HasPrefix(parts[0], "bot") {
@@ -144,11 +181,32 @@ func (f *Fake) handle(w http.ResponseWriter, r *http.Request) {
 	case "getMe":
 		f.getMeCalls++
 		ok(w, map[string]any{"id": bot.ID, "is_bot": true, "first_name": "Bot", "username": bot.Username})
+	case "getUpdates":
+		f.updateCalls++
+		var offset int64
+		decode("offset", &offset)
+		out := make([]map[string]any, 0)
+		for _, u := range bot.Updates {
+			if offset > 0 && u.ID < offset {
+				continue
+			}
+			out = append(out, map[string]any{
+				"update_id": u.ID,
+				"message": map[string]any{
+					"message_id": u.ID,
+					"from":       map[string]any{"id": u.FromID, "is_bot": false, "first_name": "User"},
+					"chat":       map[string]any{"id": u.ChatID, "type": u.Type},
+					"date":       time.Now().Unix(),
+					"text":       u.Text,
+				},
+			})
+		}
+		ok(w, out)
 	case "getChat":
 		f.getChatCalls++
 		var chatID int64
 		decode("chat_id", &chatID)
-		if !bot.Chats[chatID] {
+		if !bot.Started || chatID != bot.ChatID {
 			fail(w, http.StatusBadRequest, 400, "Bad Request: chat not found")
 			return
 		}
@@ -168,7 +226,7 @@ func (f *Fake) handle(w http.ResponseWriter, r *http.Request) {
 		var text string
 		decode("chat_id", &chatID)
 		decode("text", &text)
-		if !bot.Chats[chatID] {
+		if !bot.Started || chatID != bot.ChatID {
 			fail(w, http.StatusBadRequest, 400, "Bad Request: chat not found")
 			return
 		}

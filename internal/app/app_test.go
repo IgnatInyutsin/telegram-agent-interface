@@ -68,7 +68,7 @@ func TestServiceEndToEnd(t *testing.T) {
 
 	fakeTG := telegramtest.New()
 	defer fakeTG.Close()
-	fakeTG.AddBot(primaryToken, 2001, "AppMainBot", chatID, true)
+	fakeTG.AddBot(primaryToken, 2001, "AppMainBot", chatID, chatID, true)
 
 	// Fake OpenCode API returning a session title.
 	oc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -94,6 +94,7 @@ func TestServiceEndToEnd(t *testing.T) {
 	cfg := &config.Config{
 		TelegramToken:       primaryToken,
 		TelegramChatID:      chatID,
+		TelegramUserID:      280381658,
 		TelegramAPIBase:     fakeTG.URL(),
 		DBPath:              filepath.Join(dir, "agents.db"),
 		ListenAddr:          addr,
@@ -183,6 +184,14 @@ func TestServiceEndToEnd(t *testing.T) {
 	sess, err := st.GetSession("ses_app")
 	if err != nil || sess.DisplayName != "Сессия приложения" {
 		t.Fatalf("session = %+v, %v", sess, err)
+	}
+	users, err := st.ListUsers()
+	if err != nil || len(users) != 1 || users[0].TelegramUserID != 280381658 {
+		t.Fatalf("owner user = %+v, %v", users, err)
+	}
+	mainBot, err := st.FindBot("ses_app", "main")
+	if err != nil || mainBot.OwnerTelegramUserID != 280381658 || mainBot.ChatID != chatID {
+		t.Fatalf("primary bot owner/chat = %+v, %v", mainBot, err)
 	}
 	rawDB, _ := os.ReadFile(cfg.DBPath)
 	if strings.Contains(string(rawDB), primaryToken) {

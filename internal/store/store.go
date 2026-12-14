@@ -39,18 +39,24 @@ type Session struct {
 	LastSeenAt  time.Time `json:"last_seen_at"`
 }
 
+type User struct {
+	TelegramUserID int64     `json:"telegram_user_id"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
 type Bot struct {
-	ID             int64      `json:"id"`
-	OwnerSessionID string     `json:"owner_session_id"`
-	Name           string     `json:"name"`
-	BotID          int64      `json:"bot_id"`
-	Username       string     `json:"username"`
-	TokenEncrypted string     `json:"-"`
-	ChatID         int64      `json:"chat_id"`
-	IsDefault      bool       `json:"is_default"`
-	IsPrimary      bool       `json:"is_primary"`
-	CreatedAt      time.Time  `json:"created_at"`
-	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+	ID                  int64      `json:"id"`
+	OwnerSessionID      string     `json:"owner_session_id"`
+	OwnerTelegramUserID int64      `json:"owner_telegram_user_id"`
+	Name                string     `json:"name"`
+	BotID               int64      `json:"bot_id"`
+	Username            string     `json:"username"`
+	TokenEncrypted      string     `json:"-"`
+	ChatID              int64      `json:"chat_id"`
+	IsDefault           bool       `json:"is_default"`
+	IsPrimary           bool       `json:"is_primary"`
+	CreatedAt           time.Time  `json:"created_at"`
+	LastUsedAt          *time.Time `json:"last_used_at,omitempty"`
 }
 
 type Usage struct {
@@ -114,9 +120,14 @@ func (s *Store) migrate() error {
 			created_at TEXT NOT NULL,
 			last_seen_at TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS users (
+			telegram_user_id INTEGER PRIMARY KEY,
+			created_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS bots (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			owner_session_id TEXT NOT NULL,
+			owner_telegram_user_id INTEGER NOT NULL DEFAULT 0,
 			name TEXT NOT NULL,
 			bot_id INTEGER NOT NULL,
 			username TEXT NOT NULL DEFAULT '',
@@ -147,6 +158,44 @@ func (s *Store) migrate() error {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
+	}
+	// Additive migration for databases created before per-user ownership.
+	if err := s.ensureColumn("bots", "owner_telegram_user_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) ensureColumn(table, column, ddl string) error {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return fmt.Errorf("migrate: inspect %s: %w", table, err)
+	}
+	var names []string
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, typ        string
+			dflt             sql.NullString
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("migrate: inspect %s: %w", table, err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("migrate: inspect %s: %w", table, err)
+	}
+	rows.Close()
+	for _, n := range names {
+		if n == column {
+			return nil
+		}
+	}
+	if _, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + ddl); err != nil {
+		return fmt.Errorf("migrate: add %s.%s: %w", table, column, err)
 	}
 	return nil
 }
@@ -393,9 +442,70 @@ func (s *Store) UpsertSession(sessionID, displayName string, now time.Time) (*Se
 	return s.GetSession(sessionID)
 }
 
+// --- Users (Telegram owners) ---
+
+// EnsureUser stores the Telegram user ID that owns this interface and assigns
+// any legacy bots without an owner to it.
+func (s *Store) EnsureUser(telegramUserID int64, now time.Time) error {
+	if telegramUserID <= 0 {
+		return fmt.Errorf("%w: telegram user id must be positive", ErrInvalid)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO users(telegram_user_id, created_at) VALUES(?, ?) ON CONFLICT(telegram_user_id) DO NOTHING`,
+		telegramUserID, fmtTime(now)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE bots SET owner_telegram_user_id = ? WHERE owner_telegram_user_id = 0`, telegramUserID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) GetUser(telegramUserID int64) (*User, error) {
+	var u User
+	var created string
+	err := s.db.QueryRow(`SELECT telegram_user_id, created_at FROM users WHERE telegram_user_id = ?`, telegramUserID).
+		Scan(&u.TelegramUserID, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: user %d", ErrNotFound, telegramUserID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if u.CreatedAt, err = parseTime(created); err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (s *Store) ListUsers() ([]*User, error) {
+	rows, err := s.db.Query(`SELECT telegram_user_id, created_at FROM users ORDER BY telegram_user_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*User{}
+	for rows.Next() {
+		var u User
+		var created string
+		if err := rows.Scan(&u.TelegramUserID, &created); err != nil {
+			return nil, err
+		}
+		if u.CreatedAt, err = parseTime(created); err != nil {
+			return nil, err
+		}
+		out = append(out, &u)
+	}
+	return out, rows.Err()
+}
+
 // --- Bots ---
 
-const botColumns = `id, owner_session_id, name, bot_id, username, token_hash, token_encrypted, chat_id, is_default, is_primary, created_at, last_used_at`
+const botColumns = `id, owner_session_id, owner_telegram_user_id, name, bot_id, username, token_hash, token_encrypted, chat_id, is_default, is_primary, created_at, last_used_at`
 
 func scanBot(sc interface{ Scan(...any) error }) (*Bot, error) {
 	var (
@@ -405,7 +515,7 @@ func scanBot(sc interface{ Scan(...any) error }) (*Bot, error) {
 		created          string
 		lastUsed         sql.NullString
 	)
-	if err := sc.Scan(&b.ID, &b.OwnerSessionID, &b.Name, &b.BotID, &b.Username, &tokenHash, &enc, &b.ChatID, &defaultInt, &prim, &created, &lastUsed); err != nil {
+	if err := sc.Scan(&b.ID, &b.OwnerSessionID, &b.OwnerTelegramUserID, &b.Name, &b.BotID, &b.Username, &tokenHash, &enc, &b.ChatID, &defaultInt, &prim, &created, &lastUsed); err != nil {
 		return nil, err
 	}
 	b.TokenEncrypted = enc
@@ -427,15 +537,18 @@ func (s *Store) CountBots() (int, error) {
 	return n, err
 }
 
-// AddBot registers a bot for the owner session. The caller supplies the token
-// hash (for uniqueness) and encrypted token. If makeDefault is true, or this is
-// the first bot of the session, it becomes the default bot.
-func (s *Store) AddBot(ownerSessionID, name string, botID int64, username, tokenHash, tokenEnc string, chatID int64, isPrimary, makeDefault bool, now time.Time) (*Bot, error) {
+// AddBot registers a bot for the owner session and Telegram user. The caller
+// supplies the token hash (for uniqueness) and encrypted token. If makeDefault
+// is true, or this is the first bot of the session, it becomes the default bot.
+func (s *Store) AddBot(ownerSessionID string, ownerTelegramUserID int64, name string, botID int64, username, tokenHash, tokenEnc string, chatID int64, isPrimary, makeDefault bool, now time.Time) (*Bot, error) {
 	ownerSessionID = strings.TrimSpace(ownerSessionID)
 	name = strings.TrimSpace(name)
 	username = strings.TrimPrefix(strings.TrimSpace(username), "@")
 	if ownerSessionID == "" || name == "" {
 		return nil, fmt.Errorf("%w: bot name is required", ErrInvalid)
+	}
+	if ownerTelegramUserID <= 0 || chatID == 0 {
+		return nil, fmt.Errorf("%w: owner user id and chat id are required", ErrInvalid)
 	}
 	if len([]rune(name)) > 40 {
 		return nil, fmt.Errorf("%w: bot name is too long", ErrInvalid)
@@ -477,9 +590,9 @@ func (s *Store) AddBot(ownerSessionID, name string, botID int64, username, token
 			return nil, err
 		}
 	}
-	res, err := tx.Exec(`INSERT INTO bots(owner_session_id, name, bot_id, username, token_hash, token_encrypted, chat_id, is_default, is_primary, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ownerSessionID, name, botID, username, tokenHash, tokenEnc, chatID, boolInt(makeDefault), boolInt(isPrimary), fmtTime(now))
+	res, err := tx.Exec(`INSERT INTO bots(owner_session_id, owner_telegram_user_id, name, bot_id, username, token_hash, token_encrypted, chat_id, is_default, is_primary, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ownerSessionID, ownerTelegramUserID, name, botID, username, tokenHash, tokenEnc, chatID, boolInt(makeDefault), boolInt(isPrimary), fmtTime(now))
 	if err != nil {
 		return nil, err
 	}

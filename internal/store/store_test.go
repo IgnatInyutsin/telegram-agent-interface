@@ -186,15 +186,15 @@ func TestBotsManagement(t *testing.T) {
 	now := nowT()
 	owner := "ses_a"
 
-	primary, err := st.AddBot(owner, "main", 1001, "@MainBot", "hash-main", "ENC1", 280381658, true, false, now)
+	primary, err := st.AddBot(owner, 280381658, "main", 1001, "@MainBot", "hash-main", "ENC1", 280381658, true, false, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !primary.IsPrimary || !primary.IsDefault || primary.Username != "MainBot" || primary.ChatID != 280381658 {
+	if !primary.IsPrimary || !primary.IsDefault || primary.Username != "MainBot" || primary.ChatID != 280381658 || primary.OwnerTelegramUserID != 280381658 {
 		t.Fatalf("primary = %+v", primary)
 	}
 	// Second bot is not default by default.
-	second, err := st.AddBot(owner, "sales", 1002, "SalesBot", "hash-sales", "ENC2", 280381658, false, false, now.Add(time.Minute))
+	second, err := st.AddBot(owner, 280381658, "sales", 1002, "SalesBot", "hash-sales", "ENC2", 280381658, false, false, now.Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,16 +229,16 @@ func TestBotsManagement(t *testing.T) {
 	}
 
 	// Duplicates.
-	if _, err := st.AddBot(owner, "MAIN", 1003, "x", "hash-x", "ENC", 1, false, false, now); !errors.Is(err, ErrInvalid) {
+	if _, err := st.AddBot(owner, 280381658, "MAIN", 1003, "x", "hash-x", "ENC", 1, false, false, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("duplicate name err = %v", err)
 	}
-	if _, err := st.AddBot(owner, "new", 1003, "x", "hash-main", "ENC", 1, false, false, now); !errors.Is(err, ErrInvalid) {
+	if _, err := st.AddBot(owner, 280381658, "new", 1003, "x", "hash-main", "ENC", 1, false, false, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("duplicate token hash err = %v", err)
 	}
-	if _, err := st.AddBot(owner, "new", 1001, "x", "hash-x", "ENC", 1, false, false, now); !errors.Is(err, ErrInvalid) {
+	if _, err := st.AddBot(owner, 280381658, "new", 1001, "x", "hash-x", "ENC", 1, false, false, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("duplicate bot id err = %v", err)
 	}
-	if _, err := st.AddBot(owner, "  ", 1004, "x", "hash-y", "ENC", 1, false, false, now); !errors.Is(err, ErrInvalid) {
+	if _, err := st.AddBot(owner, 280381658, "  ", 1004, "x", "hash-y", "ENC", 1, false, false, now); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("empty name err = %v", err)
 	}
 
@@ -261,7 +261,7 @@ func TestBotsManagement(t *testing.T) {
 	}
 
 	// make_default on add switches default.
-	third, err := st.AddBot(owner, "third", 1003, "ThirdBot", "hash-third", "ENC3", 280381658, false, true, now.Add(2*time.Minute))
+	third, err := st.AddBot(owner, 280381658, "third", 1003, "ThirdBot", "hash-third", "ENC3", 280381658, false, true, now.Add(2*time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,10 +312,61 @@ func TestBotsManagement(t *testing.T) {
 	}
 }
 
+func TestUsersEnsureAndBackfill(t *testing.T) {
+	st, _ := newTestStore(t)
+	now := nowT()
+	if err := st.EnsureUser(0, now); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("zero user err = %v", err)
+	}
+	if _, err := st.GetUser(280381658); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing user err = %v", err)
+	}
+	if err := st.EnsureUser(280381658, now); err != nil {
+		t.Fatal(err)
+	}
+	// Idempotent.
+	if err := st.EnsureUser(280381658, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	u, err := st.GetUser(280381658)
+	if err != nil || u.TelegramUserID != 280381658 || !u.CreatedAt.Equal(now) {
+		t.Fatalf("user = %+v, %v", u, err)
+	}
+	users, _ := st.ListUsers()
+	if len(users) != 1 {
+		t.Fatalf("users = %+v", users)
+	}
+	// A bot can belong to the user and have its own per-bot chat id.
+	bot, err := st.AddBot("ses_a", 280381658, "diff", 1005, "DiffBot", "hash-diff", "ENC", 777000111, false, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bot.OwnerTelegramUserID != 280381658 || bot.ChatID != 777000111 {
+		t.Fatalf("bot ownership = %+v", bot)
+	}
+	if _, err := st.AddBot("ses_a", 0, "nouser", 1006, "X", "hash-x", "ENC", 1, false, false, now); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("zero owner err = %v", err)
+	}
+	if _, err := st.AddBot("ses_a", 280381658, "nochat", 1007, "Y", "hash-y", "ENC", 0, false, false, now); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("zero chat err = %v", err)
+	}
+	// EnsureUser backfills legacy bots with owner 0.
+	if _, err := st.db.Exec(`UPDATE bots SET owner_telegram_user_id = 0 WHERE id = ?`, bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnsureUser(280381658, now); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := st.GetBotByID(bot.ID)
+	if got.OwnerTelegramUserID != 280381658 {
+		t.Fatalf("legacy bot owner not backfilled: %+v", got)
+	}
+}
+
 func TestUsageLog(t *testing.T) {
 	st, _ := newTestStore(t)
 	now := nowT()
-	bot, err := st.AddBot("ses_a", "main", 1001, "MainBot", "hash", "ENC", 42, true, false, now)
+	bot, err := st.AddBot("ses_a", 280381658, "main", 1001, "MainBot", "hash", "ENC", 42, true, false, now)
 	if err != nil {
 		t.Fatal(err)
 	}
