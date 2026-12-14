@@ -47,26 +47,28 @@ func botView(b *store.Bot) BotView {
 func (s *Server) registerTools() {
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "send_message",
-		Description: "Send a Telegram message to the user. Use 'bot' to choose one of the bots available to this OpenCode session " +
-			"(alias, @username or numeric id); omit it to use the default bot. Bots are private to the session that added them. " +
+		Description: "Send a Telegram notification to the user. This interface is only for one-way notifications from agents/bots; " +
+			"it does not manage todos, schedules, tasks or reminders (those belong to a separate service). " +
+			"Use 'bot' to choose one of the bots available to this OpenCode session (alias, @username or numeric id); " +
+			"omit it to use the default bot. Bots are private to the session that added them. " +
 			"After the first authenticated call of a session, no API key is required on subsequent calls.",
 	}, s.sendMessage)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name: "add_bot",
-		Description: "Register an additional Telegram bot for this OpenCode session so messages can be sent through it. " +
+		Description: "Register an additional Telegram bot for this OpenCode session so notifications can be sent through it. " +
 			"Pass the bot token from BotFather; it is validated via Telegram getMe/getChat, stored encrypted and never returned. " +
 			"The user must have pressed /start in the new bot before adding it. Only the current session can use or remove this bot.",
 	}, s.addBot)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "list_bots",
-		Description: "List Telegram bots available to this OpenCode session: alias, @username, bot id, default flag. Tokens are never shown.",
+		Description: "List Telegram bots available to this OpenCode session for sending notifications: alias, @username, bot id, default flag. Tokens are never shown.",
 	}, s.listBots)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{
 		Name:        "set_default_bot",
-		Description: "Choose which bot of this OpenCode session is used by send_message when the 'bot' argument is omitted.",
+		Description: "Choose which bot of this OpenCode session is used by send_message for notifications when the 'bot' argument is omitted.",
 	}, s.setDefaultBot)
 
 	mcp.AddTool(s.mcpSrv, &mcp.Tool{

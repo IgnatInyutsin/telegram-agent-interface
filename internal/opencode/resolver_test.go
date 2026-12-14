@@ -34,7 +34,7 @@ func TestHTTPResolverTitleAndCache(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		_, _ = w.Write([]byte(`{"data":{"id":"ses_abc","title":"  Планировщик задач  "}}`))
+		_, _ = w.Write([]byte(`{"data":{"id":"ses_abc","title":"  Агент уведомлений  "}}`))
 	}))
 	defer srv.Close()
 
@@ -46,7 +46,7 @@ func TestHTTPResolverTitleAndCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if title != "Планировщик задач" {
+	if title != "Агент уведомлений" {
 		t.Fatalf("title = %q", title)
 	}
 	if gotUser != "opencode" || gotPass != "secret" || gotPath != "/api/session/ses_abc" {
@@ -54,7 +54,7 @@ func TestHTTPResolverTitleAndCache(t *testing.T) {
 	}
 	// Second call within TTL is served from cache.
 	now = now.Add(30 * time.Second)
-	if title, err := r.Title(context.Background(), "ses_abc"); err != nil || title != "Планировщик задач" {
+	if title, err := r.Title(context.Background(), "ses_abc"); err != nil || title != "Агент уведомлений" {
 		t.Fatalf("cached = %q, %v", title, err)
 	}
 	if atomic.LoadInt32(&hits) != 1 {
