@@ -1,0 +1,8 @@
+/bin/
+*.db
+*.db-shm
+*.db-wal
+.env
+*.env
+*.log
+config.local*
